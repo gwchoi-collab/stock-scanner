@@ -1,0 +1,6 @@
+streamlit
+finance-datareader
+pandas
+numpy
+scipy
+beautifulsoup4
