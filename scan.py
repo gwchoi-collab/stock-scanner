@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 st.set_page_config(page_title="나만의 주식 패턴 스캐너", layout="wide")
 st.title("📈 나만의 차트 패턴 종목 발굴기")
 
-# 세션 상태 초기화 (행 클릭/드롭다운 선택 시 스캔 결과 유지용)
+# 세션 상태 초기화
 if 'scan_results' not in st.session_state:
     st.session_state['scan_results'] = None
 
@@ -261,11 +261,11 @@ def plot_candlestick_with_ma(df_raw, timeframe, stock_name, stock_code):
             ))
 
     fig.update_layout(
-        title=f"{stock_name} ({stock_code}) - {timeframe} 차트",
+        title=f"{timeframe} 차트",
         xaxis_rangeslider_visible=False,
         xaxis_type='category',
-        height=480,
-        margin=dict(l=10, r=10, t=50, b=20),
+        height=420,
+        margin=dict(l=10, r=10, t=40, b=10),
         hovermode='x unified',
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
     )
@@ -273,6 +273,31 @@ def plot_candlestick_with_ma(df_raw, timeframe, stock_name, stock_code):
     fig.update_yaxes(tickformat=",d")
 
     return fig
+
+# ---------------------------------------------------------
+# 팝업(모달) 차트 함수 (@st.dialog)
+# ---------------------------------------------------------
+@st.dialog("📊 종목 상세 차트", width="large")
+def show_chart_popup(stock_name, stock_code):
+    st.markdown(f"### **{stock_name}** (`{stock_code}`)")
+
+    with st.spinner("차트 데이터를 불러오는 중입니다..."):
+        df_chart_raw = get_chart_data(stock_code)
+
+    if df_chart_raw is not None and not df_chart_raw.empty:
+        tab1, tab2, tab3, tab4 = st.tabs(["일봉", "주봉", "월봉", "년봉"])
+        config = {'displayModeBar': False}
+
+        with tab1:
+            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "일봉", stock_name, stock_code), use_container_width=True, config=config)
+        with tab2:
+            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "주봉", stock_name, stock_code), use_container_width=True, config=config)
+        with tab3:
+            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "월봉", stock_name, stock_code), use_container_width=True, config=config)
+        with tab4:
+            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "년봉", stock_name, stock_code), use_container_width=True, config=config)
+    else:
+        st.error("차트 데이터를 불러오지 못했습니다.")
 
 # ---------------------------------------------------------
 # 실행 버튼 및 스캔 로직
@@ -311,7 +336,7 @@ if st.button("🚀 전 종목 스캔 시작"):
         st.session_state['scan_results'] = pd.DataFrame()
 
 # ---------------------------------------------------------
-# 결과 출력 및 종목 선택 시 차트 표시 (모바일 터치 완벽 지원)
+# 결과 출력 및 종목 선택 시 팝업 차트 호출
 # ---------------------------------------------------------
 if st.session_state['scan_results'] is not None:
     result_df = st.session_state['scan_results']
@@ -320,7 +345,7 @@ if st.session_state['scan_results'] is not None:
         st.success(f"✅ 총 {len(result_df)}개 종목이 포착되었습니다.")
 
         # 1. 모바일 터치용 드롭다운 메뉴
-        stock_options = ["▼ 차트를 볼 종목을 선택하세요 (터치)"] + [
+        stock_options = ["▼ 차트를 볼 종목을 선택하세요 (터치 시 팝업)"] + [
             f"{row['종목명']} ({row['종목코드']}) - {row['현재가']:,}원"
             for _, row in result_df.iterrows()
         ]
@@ -342,7 +367,7 @@ if st.session_state['scan_results'] is not None:
             mime="text/csv"
         )
 
-        # 선택된 종목 판별 (드롭다운 우선, 없으면 표 행 클릭 확인)
+        # 선택된 종목 판별 후 팝업 띄우기
         sel_code = None
         sel_name = None
 
@@ -355,27 +380,7 @@ if st.session_state['scan_results'] is not None:
             sel_code = result_df.iloc[sel_idx]['종목코드']
             sel_name = result_df.iloc[sel_idx]['종목명']
 
-        # 종목이 선택되었을 때 차트 출력
         if sel_code and sel_name:
-            st.divider()
-            st.subheader(f"📊 {sel_name} ({sel_code}) 차트")
-
-            with st.spinner("차트 데이터를 불러오는 중입니다..."):
-                df_chart_raw = get_chart_data(sel_code)
-
-            if df_chart_raw is not None and not df_chart_raw.empty:
-                tab1, tab2, tab3, tab4 = st.tabs(["일봉", "주봉", "월봉", "년봉"])
-                config = {'displayModeBar': False}
-
-                with tab1:
-                    st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "일봉", sel_name, sel_code), use_container_width=True, config=config)
-                with tab2:
-                    st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "주봉", sel_name, sel_code), use_container_width=True, config=config)
-                with tab3:
-                    st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "월봉", sel_name, sel_code), use_container_width=True, config=config)
-                with tab4:
-                    st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "년봉", sel_name, sel_code), use_container_width=True, config=config)
-            else:
-                st.error("차트 데이터를 불러오지 못했습니다.")
+            show_chart_popup(sel_name, sel_code)
     else:
         st.warning("조건에 일치하는 종목이 없습니다. 왼쪽 사이드바에서 조건을 조정해 보세요.")
