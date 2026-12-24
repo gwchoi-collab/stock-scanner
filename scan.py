@@ -8,7 +8,6 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import threading
 import time
-from bs4 import BeautifulSoup
 from scipy.signal import argrelextrema
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -58,7 +57,6 @@ if pattern.startswith("3."):
 st.sidebar.divider()
 st.sidebar.header("💰 2. 컨센서스 영업이익 조건")
 
-# 항상 체크/해제 가능하도록 disabled=False 유지
 use_consensus = st.sidebar.checkbox(
     "영업이익 컨센서스 성장 필터 적용",
     value=True,
@@ -92,7 +90,6 @@ include_turnaround = st.sidebar.checkbox(
 st.sidebar.divider()
 max_workers = st.sidebar.slider("동시 스캔 속도 (스레드 수)", min_value=5, max_value=30, value=15)
 
-# 0번(컨센서스 단독 검색)일 때는 체크박스 해제 상태라도 컨센서스 필터 자동 적용 안내
 effective_consensus = True if pattern.startswith("0.") else use_consensus
 
 current_cond_text = f"**📌 현재 설정:** {pattern} | **거래대금:** {min_amount:,}억↑"
@@ -102,17 +99,98 @@ if effective_consensus:
     current_cond_text += f" | **컨센서스:** 내년 +{min_growth_y1}%↑ 또는 내후년 +{min_growth_y2}%↑"
 st.caption(current_cond_text)
 
-@st.cache_data(ttl=3600)
-def get_krx_stocks():
-    df_krx = fdr.StockListing('KRX')
-    df_stocks = df_krx[df_krx['Market'].isin(['KOSPI', 'KOSDAQ'])].copy()
-    df_stocks = df_stocks[df_stocks['Code'].str.endswith('0')]
-    df_stocks = df_stocks[~df_stocks['Name'].str.contains('스팩|리츠|ETN|ETF')]
-    keep_cols = [c for c in ['Code', 'Name', 'Market', 'Close', 'Amount'] if c in df_stocks.columns]
-    return df_stocks[keep_cols]
+# ---------------------------------------------------------
+# 안전한 URL 생성 헬퍼
+# ---------------------------------------------------------
+def get_url(target, code=""):
+    c = str(code).zfill(6)
+    base_m = "https://" + "m.stock." + "naver.com"
+    base_w = "https://" + "stock." + "naver.com"
+    base_wise = "https://" + "navercomp." + "wisereport.co.kr"
+    if target == "market_api":
+        return base_m + "/api/stocks/marketValue/"
+    elif target == "annual_api":
+        return base_m + f"/api/stock/{c}/finance/annual"
+    elif target == "wise_api":
+        return base_wise + f"/v2/company/ajax/cF1001.aspx?cmp_cd={c}&fin_typ=0&freq_typ=Y"
+    elif target == "wise_ref":
+        return base_wise + f"/v2/company/c1010001.aspx?cmp_cd={c}"
+    elif target == "chart_web":
+        return base_w + f"/domestic/stock/{c}/chart"
+    elif target == "cons_web":
+        return base_w + f"/domestic/stock/{c}/info/consensus"
+    return base_m
 
 # ---------------------------------------------------------
-# 네이버 증권(WiseReport + 모바일API) 컨센서스 영업이익 조회
+# KRX 전 종목 + 당일 거래대금 초고속 수집 (해외 서버 차단 없음)
+# ---------------------------------------------------------
+@st.cache_data(ttl=1800)
+def get_krx_stocks():
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36"
+    }
+    all_rows = []
+    base_api = get_url("market_api")
+
+    for mkt in ["KOSPI", "KOSDAQ"]:
+        page = 1
+        while True:
+            try:
+                url = f"{base_api}{mkt}?page={page}&pageSize=100"
+                resp = requests.get(url, headers=headers, timeout=5)
+                if resp.status_code != 200:
+                    break
+                data = resp.json()
+                stocks = data.get("stocks", [])
+                if not stocks:
+                    break
+
+                for s in stocks:
+                    code = str(s.get("itemCode", ""))
+                    name = str(s.get("stockName", ""))
+                    if not code.endswith("0"):
+                        continue
+                    if any(k in name for k in ["스팩", "리츠", "ETN", "ETF"]):
+                        continue
+
+                    close_val = float(str(s.get("closePrice", "0")).replace(",", "") or 0)
+                    # 네이버 API의 accumulatedTradingValue는 백만원 단위
+                    acc_val_million = float(str(s.get("accumulatedTradingValue", "0")).replace(",", "") or 0)
+                    amount_eok = round(acc_val_million / 100.0, 1)  # 억 원 단위로 변환
+
+                    all_rows.append({
+                        "Code": code,
+                        "Name": name,
+                        "Market": mkt,
+                        "Close": int(close_val),
+                        "AmountEok": amount_eok
+                    })
+
+                if len(stocks) < 100:
+                    break
+                page += 1
+            except Exception:
+                break
+
+    # 만약 네이버 마켓 API가 일시적 실패 시 FinanceDataReader 백업 사용
+    if not all_rows:
+        df_krx = fdr.StockListing('KRX')
+        df_sub = df_krx[df_krx['Market'].isin(['KOSPI', 'KOSDAQ'])].copy()
+        df_sub = df_sub[df_sub['Code'].str.endswith('0')]
+        df_sub = df_sub[~df_sub['Name'].str.contains('스팩|리츠|ETN|ETF')]
+        for _, r in df_sub.iterrows():
+            all_rows.append({
+                "Code": r['Code'],
+                "Name": r['Name'],
+                "Market": r['Market'],
+                "Close": int(r.get('Close', 0)),
+                "AmountEok": round(float(r.get('Amount', 0)) / 100_000_000, 1)
+            })
+
+    return pd.DataFrame(all_rows)
+
+# ---------------------------------------------------------
+# 네이버 증권 컨센서스 영업이익 조회 및 조건 검증
 # ---------------------------------------------------------
 def parse_number(val_str):
     if val_str is None:
@@ -126,18 +204,15 @@ def parse_number(val_str):
         return None
 
 def fetch_naver_op_dict(code):
-    """네이버 증권 종목분석(WiseReport) 및 모바일 API에서 연도별 영업이익(억원) 추출"""
-    code_str = str(code).zfill(6)
     op_dict = {}
 
     # 1차: 모바일 네이버 증권 연간 실적 API
     try:
-        m_api = f"https://naver.com{code_str}/finance/annual"
         headers_m = {
             "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36",
-            "Referer": f"https://naver.com{code_str}/finance/annual"
+            "Referer": get_url("cons_web", code)
         }
-        resp = requests.get(m_api, headers=headers_m, timeout=5)
+        resp = requests.get(get_url("annual_api", code), headers=headers_m, timeout=5)
         if resp.status_code == 200:
             data = resp.json()
             f_info = data.get("financeInfo", {})
@@ -162,15 +237,14 @@ def fetch_naver_op_dict(code):
     except Exception:
         pass
 
-    # 2차: 네이버 증권 종목분석(WiseReport) 연간 재무 JSON API (올해/내년/내후년 컨센서스 핵심 소스)
+    # 2차: 네이버 증권 종목분석(WiseReport) 연간 컨센서스 API
     if len(op_dict) < 4 or (datetime.now().year + 1) not in op_dict:
         try:
-            wise_api = f"https://wisereport.co.kr{code_str}&fin_typ=0&freq_typ=Y"
             headers_w = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-                "Referer": f"https://wisereport.co.kr{code_str}"
+                "Referer": get_url("wise_ref", code)
             }
-            resp = requests.get(wise_api, headers=headers_w, timeout=5)
+            resp = requests.get(get_url("wise_api", code), headers=headers_w, timeout=5)
             if resp.status_code == 200:
                 w_data = resp.json()
                 yymm_list = w_data.get("YYMM", [])
@@ -211,7 +285,6 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
     y1_str = "-"
     y2_str = "-"
 
-    # 내년(Y+1) 비교
     if op_y1 is not None:
         if op_y0 > 0:
             growth_y1 = ((op_y1 - op_y0) / abs(op_y0)) * 100
@@ -223,7 +296,6 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
             if allow_turnaround:
                 cond_y1 = True
 
-    # 내후년(Y+2) 비교
     if op_y2 is not None:
         if op_y0 > 0:
             growth_y2 = ((op_y2 - op_y0) / abs(op_y0)) * 100
@@ -250,48 +322,43 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
 
     return None
 
-# 사이드바 하단: 연결 상태 진단 버튼
+# 사이드바 진단 버튼
 st.sidebar.divider()
-if st.sidebar.button("🔧 컨센서스 연결 테스트 (삼성전자)"):
-    test_op = fetch_naver_op_dict("005930")
-    if test_op:
-        st.sidebar.success(f"정상 연결됨! 영업이익(억): {test_op}")
+if st.sidebar.button("🔧 데이터 수신 진단 테스트"):
+    df_test = get_krx_stocks()
+    st.sidebar.write(f"1. 수집된 KRX 종목 수: **{len(df_test)}개**")
+    op_test = fetch_naver_op_dict("005930")
+    if op_test:
+        st.sidebar.success(f"2. 삼성전자 컨센서스: {op_test}")
     else:
-        st.sidebar.error("수신 실패: 네이버 응답을 가져오지 못했습니다.")
+        st.sidebar.error("2. 컨센서스 수신 실패")
 
 # ---------------------------------------------------------
-# 종목별 차트 패턴 + 컨센서스 통합 분석 함수
+# 종목별 분석 함수
 # ---------------------------------------------------------
-def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis, check_cons, g_y1, g_y2, allow_turn):
+def analyze_stock(row, pattern_choice, min_amt_eok, start_date, end_date, basis, check_cons, g_y1, g_y2, allow_turn):
     code = row['Code']
     name = row['Name']
     market = row['Market']
+    amount_eok = float(row.get('AmountEok', 0))
+
+    # 1차 필터: 이미 수집된 당일 거래대금으로 즉시 필터링 (속도 극대화)
+    if amount_eok > 0 and amount_eok < min_amt_eok:
+        return None
 
     try:
-        # 패턴 0번(컨센서스 단독 검색)은 KRX 목록의 현재가/거래대금을 우선 활용해 속도 극대화
+        # 패턴 0번: 차트 패턴 무관 (컨센서스 조건만 단독 검색)
         if pattern_choice.startswith("0."):
-            if 'Close' in row and 'Amount' in row and pd.notna(row['Close']) and pd.notna(row['Amount']):
-                curr_close = int(row['Close'])
-                amount = float(row['Amount'])
-                if amount < min_amt_won:
-                    return None
-            else:
+            curr_close = int(row.get('Close', 0))
+            if curr_close <= 0 or amount_eok < min_amt_eok:
                 df = fdr.DataReader(code, start_date, end_date)
                 if df is None or df.empty:
                     return None
                 today = df.iloc[-1]
                 curr_close = int(today['Close'])
-                amount = float(today['Close'] * today['Volume'])
-                if amount < min_amt_won:
+                amount_eok = round((today['Close'] * today['Volume']) / 100_000_000, 1)
+                if amount_eok < min_amt_eok:
                     return None
-
-            result_dict = {
-                '시장': market,
-                '종목코드': code,
-                '종목명': name,
-                '현재가': curr_close,
-                '거래대금(억)': round(amount / 100_000_000, 1)
-            }
 
             cons_info = check_naver_consensus(
                 code,
@@ -301,17 +368,25 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis,
             )
             if cons_info is None:
                 return None
+
+            result_dict = {
+                '시장': market,
+                '종목코드': code,
+                '종목명': name,
+                '현재가': curr_close,
+                '거래대금(억)': amount_eok
+            }
             result_dict.update(cons_info)
             return result_dict
 
-        # 패턴 1~3번: 주가 데이터 조회 후 패턴 판별
+        # 패턴 1~3번: 과거 주가 데이터 조회
         df = fdr.DataReader(code, start_date, end_date)
         if df is None or len(df) < 250:
             return None
 
         today = df.iloc[-1]
-        amount = today['Close'] * today['Volume']
-        if amount < min_amt_won:
+        calc_amt_eok = round((today['Close'] * today['Volume']) / 100_000_000, 1)
+        if calc_amt_eok < min_amt_eok:
             return None
 
         result_dict = None
@@ -345,7 +420,7 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis,
                 result_dict = {
                     '시장': market, '종목코드': code, '종목명': name,
                     '현재가': int(t['Close']),
-                    '거래대금(억)': round(amount / 100_000_000, 1),
+                    '거래대금(억)': calc_amt_eok,
                     '240선대비(%)': round((t['Close'] / t['MA240'] - 1) * 100, 1),
                     '비고': f"{', '.join(p_type)} 쌍바닥"
                 }
@@ -390,7 +465,7 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis,
             result_dict = {
                 '시장': market, '종목코드': code, '종목명': name,
                 '현재가': int(t['Close']),
-                '거래대금(억)': round(amount / 100_000_000, 1),
+                '거래대금(억)': calc_amt_eok,
                 '60선이격도(%)': round((t['Close'] / t['MA60']) * 100, 1),
                 '비고': "퍼펙트 패턴 초입"
             }
@@ -437,7 +512,7 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis,
                 result_dict = {
                     '시장': market, '종목코드': code, '종목명': name,
                     '현재가': int(today['Close']),
-                    '거래대금(억)': round(amount / 100_000_000, 1),
+                    '거래대금(억)': calc_amt_eok,
                     '누적하락_카운트': f"{count}번째 (녹색캔들)",
                     '하락시작대비(%)': drop_pct
                 }
@@ -465,10 +540,9 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis,
 # 백그라운드 스레드 실행 함수
 # ---------------------------------------------------------
 def run_background_scan(job_id, df_stocks, pattern_choice, min_amount_val, max_workers_val, price_basis_val, check_cons, g_y1, g_y2, allow_turn):
-    # 패턴 0번(컨센서스 단독)은 거래대금 미달 종목을 미리 제외해 스캔 속도를 대폭 단축
-    if pattern_choice.startswith("0.") and 'Amount' in df_stocks.columns:
-        min_amt_won = min_amount_val * 100_000_000
-        df_target = df_stocks[df_stocks['Amount'].fillna(0) >= min_amt_won].copy()
+    # 거래대금 조건을 사전에 적용해 불필요한 조회 제거 (스캔 속도 대폭 향상)
+    if 'AmountEok' in df_stocks.columns and (df_stocks['AmountEok'] > 0).any():
+        df_target = df_stocks[df_stocks['AmountEok'] >= float(min_amount_val)].copy()
     else:
         df_target = df_stocks
 
@@ -478,7 +552,7 @@ def run_background_scan(job_id, df_stocks, pattern_choice, min_amount_val, max_w
     manager["results"] = None
 
     if pattern_choice.startswith("0."):
-        days_back = 20
+        days_back = 15
     elif pattern_choice.startswith("3."):
         days_back = 1460
     else:
@@ -486,14 +560,13 @@ def run_background_scan(job_id, df_stocks, pattern_choice, min_amount_val, max_w
 
     end_date = datetime.now().strftime('%Y-%m-%d')
     start_date = (datetime.now() - timedelta(days=days_back)).strftime('%Y-%m-%d')
-    min_amt_won = min_amount_val * 100_000_000
 
     temp_results = []
 
     with ThreadPoolExecutor(max_workers=max_workers_val) as executor:
         futures = {
             executor.submit(
-                analyze_stock, row, pattern_choice, min_amt_won,
+                analyze_stock, row, pattern_choice, float(min_amount_val),
                 start_date, end_date, price_basis_val, check_cons, g_y1, g_y2, allow_turn
             ): idx
             for idx, row in df_target.iterrows()
@@ -706,13 +779,13 @@ def show_chart_popup(stock_name, stock_code):
         with col_btn1:
             st.link_button(
                 "📈 네이버 차트 페이지",
-                f"https://naver.com{code_str}/chart",
+                get_url("chart_web", code_str),
                 use_container_width=True
             )
         with col_btn2:
             st.link_button(
                 "💰 네이버 컨센서스 보기",
-                f"https://naver.com{code_str}/info/consensus",
+                get_url("cons_web", code_str),
                 use_container_width=True
             )
     else:
@@ -783,23 +856,27 @@ with col2:
             st.rerun()
 
 if start_clicked:
-    with st.spinner("🔄 KRX 전 종목 목록을 불러오는 중입니다..."):
+    with st.spinner("🔄 KRX 전 종목 목록 및 거래대금을 불러오는 중입니다..."):
         df_stocks = get_krx_stocks()
-    manager["job_id"] += 1
-    manager["is_running"] = True
-    manager["completed"] = 0
-    manager["total"] = len(df_stocks)
-    current_job = manager["job_id"]
-    thread = threading.Thread(
-        target=run_background_scan,
-        args=(
-            current_job, df_stocks, pattern, min_amount, max_workers,
-            price_basis, effective_consensus, min_growth_y1, min_growth_y2, include_turnaround
-        ),
-        daemon=True
-    )
-    thread.start()
-    st.rerun()
+
+    if df_stocks.empty:
+        st.error("KRX 종목 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
+    else:
+        manager["job_id"] += 1
+        manager["is_running"] = True
+        manager["completed"] = 0
+        manager["total"] = len(df_stocks)
+        current_job = manager["job_id"]
+        thread = threading.Thread(
+            target=run_background_scan,
+            args=(
+                current_job, df_stocks, pattern, min_amount, max_workers,
+                price_basis, effective_consensus, min_growth_y1, min_growth_y2, include_turnaround
+            ),
+            daemon=True
+        )
+        thread.start()
+        st.rerun()
 
 # ---------------------------------------------------------
 # 진행 상황 모니터링
@@ -824,7 +901,7 @@ if not manager["is_running"] and manager["results"] is not None:
     info = manager["scan_info"]
 
     if info:
-        cond_details = f"**🔍 적용된 검색 조건** ({info['scan_time']} 기준 / 대상 {info['total_scanned']:,}종목 스캔)\n"
+        cond_details = f"**🔍 적용된 검색 조건** ({info['scan_time']} 기준 / 거래대금 조건 통과 {info['total_scanned']:,}종목 스캔)\n"
         cond_details += f"- **선택 패턴:** {info['pattern']}\n"
         cond_details += f"- **최소 거래대금:** {info['min_amount']:,}억 원 이상"
         if info['price_basis']:
