@@ -57,11 +57,10 @@ if pattern.startswith("3."):
 st.sidebar.divider()
 st.sidebar.header("💰 2. 컨센서스 영업이익 조건")
 
-# 0번(컨센서스 단독 검색) 선택 시에는 컨센서스 필터 강제 활성화
 is_consensus_only = pattern.startswith("0.")
 use_consensus = st.sidebar.checkbox(
     "영업이익 컨센서스 성장 필터 적용",
-    value=True,
+    value=False,
     disabled=is_consensus_only,
     help="설정한 내년 또는 내후년 영업이익 증가율 기준을 만족하는 종목만 추출합니다."
 )
@@ -128,13 +127,8 @@ def parse_number(val_str):
     except ValueError:
         return None
 
-def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_turnaround=True):
-    """
-    네이버 증권에서 연간 영업이익(올해(E), 내년(E), 내후년(E))을 조회하여
-    1) 올해 대비 내년 영업이익 target_y1_pct% 이상 증가
-    2) 올해 대비 내후년 영업이익 target_y2_pct% 이상 증가
-    조건을 만족하는지 판별합니다.
-    """
+def fetch_naver_op_dict(code):
+    """네이버 증권에서 연도별 영업이익(억원) 딕셔너리 반환 {2025: ..., 2026: ..., 2027: ...}"""
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Referer": f"https://naver.com{code}/info/consensus"
@@ -142,7 +136,7 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
 
     op_dict = {}
 
-    # 1차: 모바일 네이버 증권 연간 실적 API 조회
+    # 1차: 모바일 네이버 증권 연간 실적 공식 API
     try:
         api_url = f"https://naver.com{code}/finance/annual"
         resp = requests.get(api_url, headers=headers, timeout=5)
@@ -171,7 +165,7 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
     except Exception:
         pass
 
-    # 2차: 1차에서 충분한 연도가 안 잡혔을 경우 PC 네이버 금융 HTML 테이블 파싱 백업
+    # 2차: PC 네이버 금융 기업실적분석 HTML 테이블 백업
     if len(op_dict) < 3:
         try:
             url = f"https://naver.com{code}"
@@ -199,6 +193,13 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
                             break
         except Exception:
             pass
+
+    return op_dict
+
+def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_turnaround=True):
+    op_dict = fetch_naver_op_dict(code)
+    if not op_dict:
+        return None
 
     curr_year = datetime.now().year
     op_y0 = op_dict.get(curr_year)      # 올해(E)
@@ -245,12 +246,21 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
             op_summary += "억"
 
         return {
-            "영업이익추이(올해→내년→내후년)": op_summary,
+            f"영업이익({curr_year}→{curr_year+1}→{curr_year+2})": op_summary,
             "내년증감": y1_str,
             "내후년증감": y2_str
         }
 
     return None
+
+# 사이드바 하단: 네이버 데이터 연결 진단 버튼
+st.sidebar.divider()
+if st.sidebar.button("🔧 네이버 컨센서스 연결 테스트"):
+    test_op = fetch_naver_op_dict("005930")  # 삼성전자 테스트
+    if test_op:
+        st.sidebar.success(f"연결 정상! 삼성전자 영업이익: {test_op}")
+    else:
+        st.sidebar.error("연결 실패: 네이버 응답을 받지 못했습니다.")
 
 # ---------------------------------------------------------
 # 종목별 차트 패턴 + 컨센서스 통합 분석 함수
@@ -265,7 +275,6 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis,
         if df is None or df.empty:
             return None
 
-        # 패턴 0번(컨센서스 단독)이 아닌 경우 최소 250봉 이상 필요
         if not pattern_choice.startswith("0.") and len(df) < 250:
             return None
 
@@ -441,7 +450,6 @@ def run_background_scan(job_id, df_stocks, pattern_choice, min_amount_val, max_w
     manager["total"] = total_count
     manager["results"] = None
 
-    # 패턴 0번(컨센서스 단독)은 최근 10일치 데이터만 조회하여 속도 극대화
     if pattern_choice.startswith("0."):
         days_back = 10
     elif pattern_choice.startswith("3."):
