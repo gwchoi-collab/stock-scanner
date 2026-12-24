@@ -41,7 +41,8 @@ pattern = st.sidebar.selectbox(
         "1. 240선 아래 쌍바닥(갈매기)",
         "2. 이평선 퍼펙트 패턴 (240선 위 60선 2파 & 20선 2파 시작)",
         "3. 월봉 녹색 캔들 (중간 양봉 포함 누적 9단계 이상 하락)"
-    ]
+    ],
+    index=1
 )
 
 min_amount = st.sidebar.number_input("최소 일 거래대금 (억 원)", min_value=0, value=50, step=10)
@@ -128,17 +129,17 @@ def parse_number(val_str):
         return None
 
 def fetch_naver_op_dict(code):
-    """네이버 증권에서 연도별 영업이익(억원) 딕셔너리 반환 {2025: ..., 2026: ..., 2027: ...}"""
+    """네이버 증권에서 연도별 영업이익(억원) 딕셔너리 반환"""
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Referer": f"https://naver.com{code}/info/consensus"
+        "Referer": "https://naver.com"
     }
 
     op_dict = {}
 
     # 1차: 모바일 네이버 증권 연간 실적 공식 API
     try:
-        api_url = f"https://naver.com{code}/finance/annual"
+        api_url = "https://naver.com" + str(code) + "/finance/annual"
         resp = requests.get(api_url, headers=headers, timeout=5)
         if resp.status_code == 200:
             data = resp.json()
@@ -168,7 +169,7 @@ def fetch_naver_op_dict(code):
     # 2차: PC 네이버 금융 기업실적분석 HTML 테이블 백업
     if len(op_dict) < 3:
         try:
-            url = f"https://naver.com{code}"
+            url = "https://naver.com" + str(code)
             resp = requests.get(url, headers=headers, timeout=5)
             soup = BeautifulSoup(resp.content, "lxml")
             table = soup.select_one("div.cop_analysis table")
@@ -214,7 +215,6 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
     y1_str = "-"
     y2_str = "-"
 
-    # 내년(Y+1) 비교
     if op_y1 is not None:
         if op_y0 > 0:
             growth_y1 = ((op_y1 - op_y0) / abs(op_y0)) * 100
@@ -226,7 +226,6 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
             if allow_turnaround:
                 cond_y1 = True
 
-    # 내후년(Y+2) 비교
     if op_y2 is not None:
         if op_y0 > 0:
             growth_y2 = ((op_y2 - op_y0) / abs(op_y0)) * 100
@@ -253,14 +252,26 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
 
     return None
 
-# 사이드바 하단: 네이버 데이터 연결 진단 버튼
+# 사이드바 하단: 전체 데이터 수집 진단 버튼
 st.sidebar.divider()
-if st.sidebar.button("🔧 네이버 컨센서스 연결 테스트"):
-    test_op = fetch_naver_op_dict("005930")  # 삼성전자 테스트
+if st.sidebar.button("🔧 데이터 수집 상태 진단"):
+    try:
+        df_k = get_krx_stocks()
+        st.sidebar.write(f"1. KRX 대상 종목 수: **{len(df_k)}개**")
+    except Exception as e:
+        st.sidebar.error(f"1. KRX 목록 실패: {e}")
+
+    try:
+        df_s = fdr.DataReader("005930", (datetime.now() - timedelta(days=30)).strftime('%Y-%m-%d'))
+        st.sidebar.write(f"2. 삼성전자 주가 수신: **{len(df_s)}일치 정상**")
+    except Exception as e:
+        st.sidebar.error(f"2. 주가 수신 실패: {e}")
+
+    test_op = fetch_naver_op_dict("005930")
     if test_op:
-        st.sidebar.success(f"연결 정상! 삼성전자 영업이익: {test_op}")
+        st.sidebar.success(f"3. 네이버 컨센서스 정상: {test_op}")
     else:
-        st.sidebar.error("연결 실패: 네이버 응답을 받지 못했습니다.")
+        st.sidebar.error("3. 네이버 컨센서스 수신 실패")
 
 # ---------------------------------------------------------
 # 종목별 차트 패턴 + 컨센서스 통합 분석 함수
@@ -678,13 +689,13 @@ def show_chart_popup(stock_name, stock_code):
         with col_btn1:
             st.link_button(
                 "📈 네이버 차트 페이지",
-                f"https://naver.com{stock_code}/chart",
+                "https://naver.com" + str(stock_code) + "/chart",
                 use_container_width=True
             )
         with col_btn2:
             st.link_button(
                 "💰 네이버 컨센서스 보기",
-                f"https://naver.com{stock_code}/info/consensus",
+                "https://naver.com" + str(stock_code) + "/info/consensus",
                 use_container_width=True
             )
     else:
