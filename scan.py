@@ -20,6 +20,8 @@ if 'scan_results' not in st.session_state:
     st.session_state['scan_results'] = None
 if 'scan_info' not in st.session_state:
     st.session_state['scan_info'] = None
+if 'prev_selections' not in st.session_state:
+    st.session_state['prev_selections'] = {"all": None, "kospi": None, "kosdaq": None}
 
 # 사이드바 설정
 st.sidebar.header("🔍 1. 차트 패턴 조건")
@@ -90,7 +92,7 @@ if effective_consensus:
 st.caption(current_cond_text)
 
 # ---------------------------------------------------------
-# 네이버 공식 도메인 조립 함수 (외부 도메인 미사용)
+# 네이버 공식 도메인 조립 함수
 # ---------------------------------------------------------
 def get_naver_host(sub_list):
     return "https://" + ".".join(sub_list + ["naver", "com"])
@@ -230,7 +232,7 @@ def fetch_daily_ohlcv(code, count=600):
         return None
 
 # ---------------------------------------------------------
-# 3. 네이버 금융 자체 서버 영업이익 조회 (PC 메인 HTML + 모바일 연간 API)
+# 3. 네이버 금융 자체 서버 영업이익 조회
 # ---------------------------------------------------------
 def parse_number(val_str):
     if val_str is None:
@@ -247,7 +249,7 @@ def fetch_naver_op_dict(code):
     code_str = str(code).zfill(6)
     op_dict = {}
 
-    # 1차: 모바일 네이버 증권 연간 실적 API (2026E, 2027E, 2028E 포함)
+    # 1차: 모바일 네이버 증권 연간 실적 API
     try:
         headers_m = {
             "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36",
@@ -289,7 +291,7 @@ def fetch_naver_op_dict(code):
     except Exception:
         pass
 
-    # 2차: PC 네이버 금융 종목메인 기업실적분석 테이블 (이미 검증된 소스)
+    # 2차: PC 네이버 금융 종목메인 기업실적분석 테이블
     try:
         headers_pc = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36"
@@ -335,12 +337,11 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
     op_y1 = op_dict.get(curr_year + 1)  # 내년(2027)
     op_y2 = op_dict.get(curr_year + 2)  # 내후년(2028)
 
-    # 만약 2027/2028 추정치가 아직 미공개이고 2025 -> 2026(E)까지만 있는 종목인 경우 자동 대응
     if op_y1 is None and op_y2 is None and (curr_year - 1) in op_dict and curr_year in op_dict:
         curr_year = curr_year - 1
-        op_y0 = op_dict.get(curr_year)      # 2025
-        op_y1 = op_dict.get(curr_year + 1)  # 2026(E)
-        op_y2 = op_dict.get(curr_year + 2)  # 2027(E)
+        op_y0 = op_dict.get(curr_year)
+        op_y1 = op_dict.get(curr_year + 1)
+        op_y2 = op_dict.get(curr_year + 2)
 
     if op_y0 is None:
         return None
@@ -780,12 +781,12 @@ def show_chart_popup(stock_name, stock_code):
         st.error("차트 데이터를 불러오지 못했습니다.")
 
 # ---------------------------------------------------------
-# 시장별 결과 렌더링 헬퍼 함수
+# 시장별 결과 렌더링 헬퍼 함수 (탭 간 체크박스 충돌 방지)
 # ---------------------------------------------------------
 def render_market_section(df_sub, key_prefix):
     if df_sub.empty:
         st.info("해당 시장에서 조건에 일치하는 종목이 없습니다.")
-        return None, None
+        return None
 
     df_sub = df_sub.reset_index(drop=True)
 
@@ -816,19 +817,29 @@ def render_market_section(df_sub, key_prefix):
         key=f"dl_{key_prefix}"
     )
 
+    current_sel = None
     if selected_option != stock_options[0]:
         sel_idx = stock_options.index(selected_option) - 1
-        return df_sub.iloc[sel_idx]['종목코드'], df_sub.iloc[sel_idx]['종목명']
+        current_sel = (df_sub.iloc[sel_idx]['종목명'], df_sub.iloc[sel_idx]['종목코드'])
     elif event.selection.rows:
         sel_idx = event.selection.rows[0]
-        return df_sub.iloc[sel_idx]['종목코드'], df_sub.iloc[sel_idx]['종목명']
+        current_sel = (df_sub.iloc[sel_idx]['종목명'], df_sub.iloc[sel_idx]['종목코드'])
 
-    return None, None
+    prev_sel = st.session_state['prev_selections'].get(key_prefix)
+    st.session_state['prev_selections'][key_prefix] = current_sel
+
+    # 이 탭에서 직전과 다른 종목이 새롭게 선택되었을 때만 반환
+    if current_sel is not None and current_sel != prev_sel:
+        return current_sel
+
+    return None
 
 # ---------------------------------------------------------
 # 실행 버튼 및 실시간 로딩바 스캔 로직
 # ---------------------------------------------------------
 if st.button("🚀 전 종목 스캔 시작", use_container_width=True):
+    st.session_state['prev_selections'] = {"all": None, "kospi": None, "kosdaq": None}
+
     with st.spinner("🔄 전 종목 목록 및 거래대금을 불러오는 중입니다..."):
         df_stocks = get_krx_stocks()
 
@@ -926,24 +937,24 @@ if st.session_state['scan_results'] is not None:
             f"🔴 코스닥 ({len(kosdaq_df)})"
         ])
 
-        selected_target = None
+        newly_selected = None
 
         with tab_all:
-            code_all, name_all = render_market_section(result_df, "all")
-            if code_all:
-                selected_target = (name_all, code_all)
+            sel_all = render_market_section(result_df, "all")
+            if sel_all:
+                newly_selected = sel_all
 
         with tab_kospi:
-            code_kp, name_kp = render_market_section(kospi_df, "kospi")
-            if code_kp:
-                selected_target = (name_kp, code_kp)
+            sel_kp = render_market_section(kospi_df, "kospi")
+            if sel_kp:
+                newly_selected = sel_kp
 
         with tab_kosdaq:
-            code_kd, name_kd = render_market_section(kosdaq_df, "kosdaq")
-            if code_kd:
-                selected_target = (name_kd, code_kd)
+            sel_kd = render_market_section(kosdaq_df, "kosdaq")
+            if sel_kd:
+                newly_selected = sel_kd
 
-        if selected_target:
-            show_chart_popup(selected_target[0], selected_target[1])
+        if newly_selected:
+            show_chart_popup(newly_selected[0], newly_selected[1])
     else:
         st.warning("조건에 일치하는 종목이 없습니다. 왼쪽 사이드바에서 조건을 조정해 보세요.")
