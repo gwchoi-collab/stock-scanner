@@ -3,6 +3,7 @@ import FinanceDataReader as fdr
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import threading
 import time
 from scipy.signal import argrelextrema
@@ -254,7 +255,7 @@ def run_background_scan(job_id, df_stocks, pattern_choice, min_amount_val, max_w
         manager["is_running"] = False
 
 # ---------------------------------------------------------
-# 차트 데이터 조회 및 Plotly 차트 생성 함수
+# 네이버 증권 스타일 차트 생성 함수 (기존 5·20·60·120·240선 & 지정 색상 유지)
 # ---------------------------------------------------------
 @st.cache_data(ttl=600)
 def get_chart_data(code):
@@ -262,7 +263,7 @@ def get_chart_data(code):
     df = fdr.DataReader(code, start_dt)
     return df
 
-def plot_candlestick_with_ma(df_raw, timeframe, stock_name, stock_code, zoom_level="기본"):
+def plot_naver_style_chart(df_raw, timeframe, zoom_level="기본"):
     zoom_multiplier = {"확대 (크게)": 0.5, "기본": 1.0, "축소 (길게)": 2.0}[zoom_level]
 
     if timeframe == "일봉":
@@ -278,13 +279,13 @@ def plot_candlestick_with_ma(df_raw, timeframe, stock_name, stock_code, zoom_lev
         df = df_raw.resample('YE').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}).dropna()
         display_bars = 30
 
-    # 이평선 색상 지정: 5선(파랑), 20선(빨강), 60선(녹색), 120선(흰색), 240선(보라색)
+    # 기존 이평선 종류(5, 20, 60, 120, 240) 및 지정 색상 100% 유지
     ma_configs = [
-        (5, 'MA5', '#2979FF'),     # 파란색
-        (20, 'MA20', '#FF1744'),   # 빨간색
-        (60, 'MA60', '#00E676'),   # 녹색
-        (120, 'MA120', '#FFFFFF'), # 흰색
-        (240, 'MA240', '#D500F9')  # 보라색
+        (5, 'MA5', '#2979FF'),     # 5선: 파란색
+        (20, 'MA20', '#FF1744'),   # 20선: 빨간색
+        (60, 'MA60', '#00E676'),   # 60선: 녹색
+        (120, 'MA120', '#FFFFFF'), # 120선: 흰색
+        (240, 'MA240', '#D500F9')  # 240선: 보라색
     ]
     for period, col_name, _ in ma_configs:
         df[col_name] = df['Close'].rolling(window=period).mean()
@@ -298,19 +299,30 @@ def plot_candlestick_with_ma(df_raw, timeframe, stock_name, stock_code, zoom_lev
     else:
         x_dates = df_plot.index.strftime('%Y-%m-%d')
 
-    fig = go.Figure()
+    # 네이버 증권 차트처럼 상단(캔들+이평선 75%) / 하단(거래량 25%) 2단 구성
+    fig = make_subplots(
+        rows=2, cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.04,
+        row_heights=[0.75, 0.25]
+    )
 
+    # 1단: 네이버 스타일 캔들 (양봉 꽉 찬 빨강, 음봉 꽉 찬 파랑)
     fig.add_trace(go.Candlestick(
         x=x_dates,
         open=df_plot['Open'],
         high=df_plot['High'],
         low=df_plot['Low'],
         close=df_plot['Close'],
-        increasing_line_color='#FF5252',
-        decreasing_line_color='#448AFF',
-        name='캔들'
-    ))
+        increasing_line_color='#F44336',
+        increasing_fillcolor='#F44336',
+        decreasing_line_color='#2196F3',
+        decreasing_fillcolor='#2196F3',
+        name='캔들',
+        showlegend=False
+    ), row=1, col=1)
 
+    # 1단: 기존 이평선 5개 추가
     for period, col_name, color in ma_configs:
         if df_plot[col_name].notna().any():
             fig.add_trace(go.Scatter(
@@ -318,17 +330,28 @@ def plot_candlestick_with_ma(df_raw, timeframe, stock_name, stock_code, zoom_lev
                 y=df_plot[col_name],
                 mode='lines',
                 line=dict(color=color, width=1.6),
-                name=f'{period}선'
-            ))
+                name=f'{period}'
+            ), row=1, col=1)
+
+    # 2단: 네이버 스타일 거래량 막대 (전봉 대비 상승 빨강, 하락 파랑)
+    prev_close = df_plot['Close'].shift(1).fillna(df_plot['Open'])
+    vol_colors = np.where(df_plot['Close'] >= prev_close, '#F44336', '#2196F3')
+
+    fig.add_trace(go.Bar(
+        x=x_dates,
+        y=df_plot['Volume'],
+        marker_color=vol_colors,
+        name='거래량',
+        showlegend=False
+    ), row=2, col=1)
 
     fig.update_layout(
         template='plotly_dark',
         paper_bgcolor='#131722',
         plot_bgcolor='#131722',
         xaxis_rangeslider_visible=False,
-        xaxis_type='category',
         dragmode=False,
-        height=400,
+        height=470,
         margin=dict(l=5, r=5, t=35, b=10),
         hovermode='x unified',
         legend=dict(
@@ -337,40 +360,88 @@ def plot_candlestick_with_ma(df_raw, timeframe, stock_name, stock_code, zoom_lev
             y=1.01,
             xanchor="left",
             x=0,
-            font=dict(size=11, color='#FFFFFF')
+            font=dict(size=12, color='#FFFFFF')
         )
     )
-    fig.update_xaxes(nticks=6, fixedrange=True, showgrid=True, gridcolor='#2A2E39')
-    fig.update_yaxes(tickformat=",d", fixedrange=True, showgrid=True, gridcolor='#2A2E39')
+
+    # X축/Y축 고정 및 우측 가격축 배치 (네이버/HTS 차트 스타일)
+    fig.update_xaxes(type='category', nticks=6, fixedrange=True, showgrid=True, gridcolor='#2A2E39')
+    fig.update_yaxes(tickformat=",d", fixedrange=True, showgrid=True, gridcolor='#2A2E39', side='right', row=1, col=1)
+    fig.update_yaxes(tickformat=",d", fixedrange=True, showgrid=False, side='right', row=2, col=1)
 
     return fig
 
-@st.dialog("📊 종목 상세 차트", width="large")
+# ---------------------------------------------------------
+# 네이버 차트 스타일 팝업 함수 (@st.dialog)
+# ---------------------------------------------------------
+@st.dialog("📊 네이버 스타일 상세 차트", width="large")
 def show_chart_popup(stock_name, stock_code):
-    st.markdown(f"### **{stock_name}** (`{stock_code}`)")
-
-    zoom_level = st.radio(
-        "🔍 차트 배율 선택",
-        ["확대 (크게)", "기본", "축소 (길게)"],
-        index=1,
-        horizontal=True
-    )
-
     with st.spinner("차트 데이터를 불러오는 중입니다..."):
         df_chart_raw = get_chart_data(stock_code)
 
     if df_chart_raw is not None and not df_chart_raw.empty:
+        # 네이버 증권 상단 현재가 / 전일비 / 등락률 헤더 구현
+        last_row = df_chart_raw.iloc[-1]
+        prev_row = df_chart_raw.iloc[-2] if len(df_chart_raw) >= 2 else last_row
+
+        curr_price = int(last_row['Close'])
+        diff = curr_price - int(prev_row['Close'])
+        diff_pct = (diff / prev_row['Close'] * 100) if prev_row['Close'] > 0 else 0.0
+
+        if diff > 0:
+            price_color = "#FF5252"
+            arrow = "▲"
+        elif diff < 0:
+            price_color = "#448AFF"
+            arrow = "▼"
+        else:
+            price_color = "#FFFFFF"
+            arrow = "-"
+
+        st.markdown(
+            f"""
+            <div style="background-color:#1E222D; padding:12px 15px; border-radius:8px; margin-bottom:10px;">
+                <div style="font-size:18px; font-weight:bold; color:#FFFFFF;">
+                    {stock_name} <span style="font-size:14px; color:#9E9E9E;">({stock_code})</span>
+                </div>
+                <div style="font-size:24px; font-weight:bold; color:{price_color}; margin-top:2px;">
+                    {curr_price:,}원
+                    <span style="font-size:15px; margin-left:8px;">
+                        {arrow} {abs(diff):,} ({diff_pct:+.2f}%)
+                    </span>
+                </div>
+                <div style="font-size:12px; color:#B0BEC5; margin-top:4px;">
+                    시가 {int(last_row['Open']):,} | 고가 {int(last_row['High']):,} | 저가 {int(last_row['Low']):,} | 거래량 {int(last_row['Volume']):,}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+        zoom_level = st.radio(
+            "🔍 차트 배율",
+            ["확대 (크게)", "기본", "축소 (길게)"],
+            index=1,
+            horizontal=True
+        )
+
         tab1, tab2, tab3, tab4 = st.tabs(["일봉", "주봉", "월봉", "년봉"])
         config = {'displayModeBar': False, 'scrollZoom': False}
 
         with tab1:
-            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "일봉", stock_name, stock_code, zoom_level), use_container_width=True, config=config)
+            st.plotly_chart(plot_naver_style_chart(df_chart_raw, "일봉", zoom_level), use_container_width=True, config=config)
         with tab2:
-            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "주봉", stock_name, stock_code, zoom_level), use_container_width=True, config=config)
+            st.plotly_chart(plot_naver_style_chart(df_chart_raw, "주봉", zoom_level), use_container_width=True, config=config)
         with tab3:
-            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "월봉", stock_name, stock_code, zoom_level), use_container_width=True, config=config)
+            st.plotly_chart(plot_naver_style_chart(df_chart_raw, "월봉", zoom_level), use_container_width=True, config=config)
         with tab4:
-            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "년봉", stock_name, stock_code, zoom_level), use_container_width=True, config=config)
+            st.plotly_chart(plot_naver_style_chart(df_chart_raw, "년봉", zoom_level), use_container_width=True, config=config)
+
+        st.link_button(
+            f"🔗 네이버 증권에서 '{stock_name}' 웹페이지 열기",
+            f"https://naver.com{stock_code}/chart",
+            use_container_width=True
+        )
     else:
         st.error("차트 데이터를 불러오지 못했습니다.")
 
