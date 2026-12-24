@@ -58,8 +58,29 @@ st.sidebar.header("💰 2. 컨센서스 영업이익 조건")
 use_consensus = st.sidebar.checkbox(
     "영업이익 컨센서스 성장 필터 적용",
     value=True,
-    help="올해 대비 내년 영업이익 50% 이상 증가 OR 내후년 100% 이상 증가 종목만 추출합니다."
+    help="설정한 내년 또는 내후년 영업이익 증가율 기준을 만족하는 종목만 추출합니다."
 )
+
+col_g1, col_g2 = st.sidebar.columns(2)
+with col_g1:
+    min_growth_y1 = st.number_input(
+        "내년 증가율(%↑)",
+        min_value=0,
+        max_value=1000,
+        value=50,
+        step=10,
+        disabled=not use_consensus
+    )
+with col_g2:
+    min_growth_y2 = st.number_input(
+        "내후년 증가율(%↑)",
+        min_value=0,
+        max_value=2000,
+        value=100,
+        step=10,
+        disabled=not use_consensus
+    )
+
 include_turnaround = st.sidebar.checkbox(
     "적자 → 흑자전환 종목 포함",
     value=True,
@@ -75,7 +96,7 @@ current_cond_text = f"**📌 현재 설정:** {pattern} | **거래대금:** {min
 if pattern.startswith("3."):
     current_cond_text += f" | **기준:** {price_basis}"
 if use_consensus:
-    current_cond_text += " | **컨센서스:** 내년 +50%↑ 또는 내후년 +100%↑"
+    current_cond_text += f" | **컨센서스:** 내년 +{min_growth_y1}%↑ 또는 내후년 +{min_growth_y2}%↑"
 st.caption(current_cond_text)
 
 @st.cache_data(ttl=3600)
@@ -100,11 +121,11 @@ def parse_number(val_str):
     except ValueError:
         return None
 
-def check_naver_consensus(code, allow_turnaround=True):
+def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_turnaround=True):
     """
     네이버 증권에서 연간 영업이익(올해(E), 내년(E), 내후년(E))을 조회하여
-    1) 올해 대비 내년 영업이익 +50% 이상 증가
-    2) 올해 대비 내후년 영업이익 +100% 이상 증가
+    1) 올해 대비 내년 영업이익 target_y1_pct% 이상 증가
+    2) 올해 대비 내후년 영업이익 target_y2_pct% 이상 증가
     조건을 만족하는지 판별합니다.
     """
     headers = {
@@ -112,9 +133,9 @@ def check_naver_consensus(code, allow_turnaround=True):
         "Referer": f"https://naver.com{code}/info/consensus"
     }
 
-    op_dict = {}  # {연도정수: 영업이익(억원)}
+    op_dict = {}
 
-    # 1차: 모바일/신규 네이버 증권 API 조회 (신규 웹 화면과 동일한 데이터 소스)
+    # 1차: 모바일/신규 네이버 증권 API 조회
     try:
         api_url = f"https://naver.com{code}/finance/annual"
         resp = requests.get(api_url, headers=headers, timeout=4)
@@ -124,7 +145,6 @@ def check_naver_consensus(code, allow_turnaround=True):
             tr_titles = finance_info.get("trTitleList", [])
             row_list = finance_info.get("rowList", [])
 
-            # 영업이익 행 찾기
             op_row = None
             for r in row_list:
                 if "영업이익" in r.get("title", "") and "률" not in r.get("title", ""):
@@ -133,8 +153,7 @@ def check_naver_consensus(code, allow_turnaround=True):
 
             if op_row:
                 for t_info in tr_titles:
-                    key = t_info.get("key")  # 예: "202612"
-                    title = t_info.get("title", "")  # 예: "2026.12(E)"
+                    key = t_info.get("key")
                     if key and len(key) >= 4:
                         yr = int(key[:4])
                         col_data = op_row.get(key, {})
@@ -144,7 +163,7 @@ def check_naver_consensus(code, allow_turnaround=True):
     except Exception:
         pass
 
-    # 2차: 1차 실패 시 기존 네이버 금융 HTML 테이블 파싱 백업
+    # 2차: 기존 네이버 금융 HTML 테이블 파싱 백업
     if len(op_dict) < 3:
         try:
             url = f"https://naver.com{code}"
@@ -171,12 +190,11 @@ def check_naver_consensus(code, allow_turnaround=True):
         except Exception:
             pass
 
-    curr_year = datetime.now().year  # 2026
-    op_y0 = op_dict.get(curr_year)      # 올해(2026E)
-    op_y1 = op_dict.get(curr_year + 1)  # 내년(2027E)
-    op_y2 = op_dict.get(curr_year + 2)  # 내후년(2028E)
+    curr_year = datetime.now().year
+    op_y0 = op_dict.get(curr_year)      # 올해(E)
+    op_y1 = op_dict.get(curr_year + 1)  # 내년(E)
+    op_y2 = op_dict.get(curr_year + 2)  # 내후년(E)
 
-    # 올해 컨센서스가 없으면 비교 불가 -> 제외
     if op_y0 is None:
         return None
 
@@ -185,24 +203,24 @@ def check_naver_consensus(code, allow_turnaround=True):
     y1_str = "-"
     y2_str = "-"
 
-    # 내년(Y+1) 비교: 최소 50% 이상 증가
+    # 내년(Y+1) 비교
     if op_y1 is not None:
         if op_y0 > 0:
             growth_y1 = ((op_y1 - op_y0) / abs(op_y0)) * 100
             y1_str = f"{growth_y1:+.0f}%"
-            if growth_y1 >= 50.0:
+            if growth_y1 >= float(target_y1_pct):
                 cond_y1 = True
         elif op_y0 <= 0 and op_y1 > 0:
             y1_str = "흑자전환"
             if allow_turnaround:
                 cond_y1 = True
 
-    # 내후년(Y+2) 비교: 최소 100% 이상 증가
+    # 내후년(Y+2) 비교
     if op_y2 is not None:
         if op_y0 > 0:
             growth_y2 = ((op_y2 - op_y0) / abs(op_y0)) * 100
             y2_str = f"{growth_y2:+.0f}%"
-            if growth_y2 >= 100.0:
+            if growth_y2 >= float(target_y2_pct):
                 cond_y2 = True
         elif op_y0 <= 0 and op_y2 > 0:
             y2_str = "흑자전환"
@@ -217,7 +235,7 @@ def check_naver_consensus(code, allow_turnaround=True):
             op_summary += "억"
 
         return {
-            "영업이익추이(26→27→28)": op_summary,
+            "영업이익추이(올해→내년→내후년)": op_summary,
             "내년증감": y1_str,
             "내후년증감": y2_str
         }
@@ -227,7 +245,7 @@ def check_naver_consensus(code, allow_turnaround=True):
 # ---------------------------------------------------------
 # 종목별 차트 패턴 + 컨센서스 통합 분석 함수
 # ---------------------------------------------------------
-def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis, check_cons, allow_turn):
+def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis, check_cons, g_y1, g_y2, allow_turn):
     code = row['Code']
     name = row['Name']
     market = row['Market']
@@ -375,7 +393,12 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis,
 
         # 2단계: 컨센서스 영업이익 필터가 켜져 있는 경우 네이버 컨센서스 조회
         if check_cons:
-            cons_info = check_naver_consensus(code, allow_turnaround=allow_turn)
+            cons_info = check_naver_consensus(
+                code,
+                target_y1_pct=g_y1,
+                target_y2_pct=g_y2,
+                allow_turnaround=allow_turn
+            )
             if cons_info is None:
                 return None
             result_dict.update(cons_info)
@@ -388,7 +411,7 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis,
 # ---------------------------------------------------------
 # 백그라운드 스레드 실행 함수
 # ---------------------------------------------------------
-def run_background_scan(job_id, df_stocks, pattern_choice, min_amount_val, max_workers_val, price_basis_val, check_cons, allow_turn):
+def run_background_scan(job_id, df_stocks, pattern_choice, min_amount_val, max_workers_val, price_basis_val, check_cons, g_y1, g_y2, allow_turn):
     total_count = len(df_stocks)
     manager["completed"] = 0
     manager["total"] = total_count
@@ -405,7 +428,7 @@ def run_background_scan(job_id, df_stocks, pattern_choice, min_amount_val, max_w
         futures = {
             executor.submit(
                 analyze_stock, row, pattern_choice, min_amt_won,
-                start_date, end_date, price_basis_val, check_cons, allow_turn
+                start_date, end_date, price_basis_val, check_cons, g_y1, g_y2, allow_turn
             ): idx
             for idx, row in df_stocks.iterrows()
         }
@@ -424,6 +447,8 @@ def run_background_scan(job_id, df_stocks, pattern_choice, min_amount_val, max_w
             'min_amount': min_amount_val,
             'price_basis': price_basis_val if pattern_choice.startswith("3.") else None,
             'use_consensus': check_cons,
+            'min_growth_y1': g_y1,
+            'min_growth_y2': g_y2,
             'include_turnaround': allow_turn,
             'total_scanned': total_count,
             'scan_time': scan_time
@@ -435,7 +460,7 @@ def run_background_scan(job_id, df_stocks, pattern_choice, min_amount_val, max_w
         manager["is_running"] = False
 
 # ---------------------------------------------------------
-# 네이버 증권 스타일 차트 생성 함수 (기존 5·20·60·120·240선 & 지정 색상 유지)
+# 네이버 증권 스타일 차트 생성 함수
 # ---------------------------------------------------------
 @st.cache_data(ttl=600)
 def get_chart_data(code):
@@ -459,7 +484,6 @@ def plot_naver_style_chart(df_raw, timeframe, zoom_level="기본"):
         df = df_raw.resample('YE').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}).dropna()
         display_bars = 30
 
-    # 기존 이평선 종류(5, 20, 60, 120, 240) 및 지정 색상 유지
     ma_configs = [
         (5, 'MA5', '#2979FF'),     # 5선: 파란색
         (20, 'MA20', '#FF1744'),   # 20선: 빨간색
@@ -701,7 +725,10 @@ if start_clicked:
     current_job = manager["job_id"]
     thread = threading.Thread(
         target=run_background_scan,
-        args=(current_job, df_stocks, pattern, min_amount, max_workers, price_basis, use_consensus, include_turnaround),
+        args=(
+            current_job, df_stocks, pattern, min_amount, max_workers,
+            price_basis, use_consensus, min_growth_y1, min_growth_y2, include_turnaround
+        ),
         daemon=True
     )
     thread.start()
@@ -737,7 +764,9 @@ if not manager["is_running"] and manager["results"] is not None:
             cond_details += f"\n- **하락 갱신 기준:** {info['price_basis']}"
         if info.get('use_consensus'):
             turn_txt = " (적자→흑자전환 포함)" if info.get('include_turnaround') else " (흑자 기업만)"
-            cond_details += f"\n- **컨센서스 조건:** 올해 대비 내년 영업이익 +50%↑ 또는 내후년 +100%↑{turn_txt}"
+            g1_val = info.get('min_growth_y1', 50)
+            g2_val = info.get('min_growth_y2', 100)
+            cond_details += f"\n- **컨센서스 조건:** 올해 대비 내년 영업이익 +{g1_val}%↑ 또는 내후년 +{g2_val}%↑{turn_txt}"
         st.info(cond_details)
 
     if not result_df.empty:
