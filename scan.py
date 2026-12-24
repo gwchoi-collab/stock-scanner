@@ -13,6 +13,8 @@ st.title("📈 나만의 차트 패턴 종목 발굴기")
 # 세션 상태 초기화
 if 'scan_results' not in st.session_state:
     st.session_state['scan_results'] = None
+if 'scan_info' not in st.session_state:
+    st.session_state['scan_info'] = None
 
 # 사이드바 설정
 st.sidebar.header("🔍 검색 조건 설정")
@@ -35,6 +37,12 @@ if pattern.startswith("3."):
         ["종가(Close)", "저가(Low)"],
         help="이전 하락 캔들의 종가보다 낮으면 카운트할지, 저가보다 낮으면 카운트할지 선택합니다."
     )
+
+# 메인 화면 상단에 현재 선택된 검색 조건 미리보기 표시 (모바일 편의성)
+current_cond_text = f"**📌 현재 설정 조건:** {pattern} | **최소 거래대금:** {min_amount:,}억 원 이상"
+if pattern.startswith("3."):
+    current_cond_text += f" | **비교 기준:** {price_basis}"
+st.caption(current_cond_text)
 
 @st.cache_data(ttl=3600)
 def get_krx_stocks():
@@ -330,6 +338,16 @@ if st.button("🚀 전 종목 스캔 시작"):
             if res is not None:
                 results.append(res)
 
+    # 스캔에 사용된 실제 조건과 시각을 세션에 저장
+    scan_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    st.session_state['scan_info'] = {
+        'pattern': pattern,
+        'min_amount': min_amount,
+        'price_basis': price_basis if pattern.startswith("3.") else None,
+        'total_scanned': total_count,
+        'scan_time': scan_time
+    }
+
     if results:
         st.session_state['scan_results'] = pd.DataFrame(results).sort_values(by='거래대금(억)', ascending=False).reset_index(drop=True)
     else:
@@ -340,6 +358,16 @@ if st.button("🚀 전 종목 스캔 시작"):
 # ---------------------------------------------------------
 if st.session_state['scan_results'] is not None:
     result_df = st.session_state['scan_results']
+    info = st.session_state['scan_info']
+
+    # 검색된 조건 요약 박스 출력
+    if info:
+        cond_details = f"**🔍 적용된 검색 조건** ({info['scan_time']} 기준 / 전체 {info['total_scanned']:,}종목 스캔)\n"
+        cond_details += f"- **선택 패턴:** {info['pattern']}\n"
+        cond_details += f"- **최소 거래대금:** {info['min_amount']:,}억 원 이상"
+        if info['price_basis']:
+            cond_details += f"\n- **하락 갱신 기준:** {info['price_basis']}"
+        st.info(cond_details)
 
     if not result_df.empty:
         st.success(f"✅ 총 {len(result_df)}개 종목이 포착되었습니다.")
