@@ -37,6 +37,7 @@ st.sidebar.header("🔍 1. 차트 패턴 조건")
 pattern = st.sidebar.selectbox(
     "검색할 차트 패턴을 선택하세요",
     [
+        "0. 차트 패턴 무관 (컨센서스 조건만 단독 검색)",
         "1. 240선 아래 쌍바닥(갈매기)",
         "2. 이평선 퍼펙트 패턴 (240선 위 60선 2파 & 20선 2파 시작)",
         "3. 월봉 녹색 캔들 (중간 양봉 포함 누적 9단계 이상 하락)"
@@ -55,11 +56,17 @@ if pattern.startswith("3."):
 
 st.sidebar.divider()
 st.sidebar.header("💰 2. 컨센서스 영업이익 조건")
+
+# 0번(컨센서스 단독 검색) 선택 시에는 컨센서스 필터 강제 활성화
+is_consensus_only = pattern.startswith("0.")
 use_consensus = st.sidebar.checkbox(
     "영업이익 컨센서스 성장 필터 적용",
     value=True,
+    disabled=is_consensus_only,
     help="설정한 내년 또는 내후년 영업이익 증가율 기준을 만족하는 종목만 추출합니다."
 )
+if is_consensus_only:
+    use_consensus = True
 
 col_g1, col_g2 = st.sidebar.columns(2)
 with col_g1:
@@ -129,16 +136,16 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
     조건을 만족하는지 판별합니다.
     """
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Referer": f"https://naver.com{code}/info/consensus"
     }
 
     op_dict = {}
 
-    # 1차: 모바일/신규 네이버 증권 API 조회
+    # 1차: 모바일 네이버 증권 연간 실적 API 조회
     try:
         api_url = f"https://naver.com{code}/finance/annual"
-        resp = requests.get(api_url, headers=headers, timeout=4)
+        resp = requests.get(api_url, headers=headers, timeout=5)
         if resp.status_code == 200:
             data = resp.json()
             finance_info = data.get("financeInfo", {})
@@ -147,7 +154,8 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
 
             op_row = None
             for r in row_list:
-                if "영업이익" in r.get("title", "") and "률" not in r.get("title", ""):
+                title_txt = r.get("title", "")
+                if "영업이익" in title_txt and "률" not in title_txt:
                     op_row = r.get("columns", {})
                     break
 
@@ -163,30 +171,32 @@ def check_naver_consensus(code, target_y1_pct=50.0, target_y2_pct=100.0, allow_t
     except Exception:
         pass
 
-    # 2차: 기존 네이버 금융 HTML 테이블 파싱 백업
+    # 2차: 1차에서 충분한 연도가 안 잡혔을 경우 PC 네이버 금융 HTML 테이블 파싱 백업
     if len(op_dict) < 3:
         try:
             url = f"https://naver.com{code}"
-            resp = requests.get(url, headers=headers, timeout=4)
-            soup = BeautifulSoup(resp.text, "lxml")
+            resp = requests.get(url, headers=headers, timeout=5)
+            soup = BeautifulSoup(resp.content, "lxml")
             table = soup.select_one("div.cop_analysis table")
             if table:
-                ths = table.select("thead tr")[1].select("th")
-                years = []
-                for th in ths:
-                    m = re.search(r"(20\d{2})\.\d{2}", th.get_text())
-                    years.append(int(m.group(1)) if m else None)
+                thead_trs = table.select("thead tr")
+                if len(thead_trs) >= 2:
+                    ths = thead_trs[1].select("th")
+                    years = []
+                    for th in ths:
+                        m = re.search(r"(20\d{2})\.\d{2}", th.get_text())
+                        years.append(int(m.group(1)) if m else None)
 
-                for tr in table.select("tbody tr"):
-                    th_title = tr.select_one("th")
-                    if th_title and "영업이익" in th_title.get_text() and "률" not in th_title.get_text():
-                        tds = tr.select("td")
-                        for yr, td in zip(years, tds):
-                            if yr is not None:
-                                val = parse_number(td.get_text())
-                                if val is not None:
-                                    op_dict[yr] = val
-                        break
+                    for tr in table.select("tbody tr"):
+                        th_title = tr.select_one("th")
+                        if th_title and "영업이익" in th_title.get_text() and "률" not in th_title.get_text():
+                            tds = tr.select("td")
+                            for yr, td in zip(years, tds):
+                                if yr is not None and yr not in op_dict:
+                                    val = parse_number(td.get_text())
+                                    if val is not None:
+                                        op_dict[yr] = val
+                            break
         except Exception:
             pass
 
@@ -252,7 +262,11 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis,
 
     try:
         df = fdr.DataReader(code, start_date, end_date)
-        if df is None or len(df) < 250:
+        if df is None or df.empty:
+            return None
+
+        # 패턴 0번(컨센서스 단독)이 아닌 경우 최소 250봉 이상 필요
+        if not pattern_choice.startswith("0.") and len(df) < 250:
             return None
 
         today = df.iloc[-1]
@@ -262,8 +276,18 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis,
 
         result_dict = None
 
+        # 패턴 0: 차트 패턴 무관 (컨센서스 조건만 단독 검색)
+        if pattern_choice.startswith("0."):
+            result_dict = {
+                '시장': market,
+                '종목코드': code,
+                '종목명': name,
+                '현재가': int(today['Close']),
+                '거래대금(억)': round(amount / 100_000_000, 1)
+            }
+
         # 패턴 1: 240선 아래 쌍바닥(갈매기)
-        if pattern_choice.startswith("1."):
+        elif pattern_choice.startswith("1."):
             df['MA20'] = df['Close'].rolling(20).mean()
             df['MA60'] = df['Close'].rolling(60).mean()
             df['MA240'] = df['Close'].rolling(240).mean()
@@ -391,7 +415,7 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis,
         if result_dict is None:
             return None
 
-        # 2단계: 컨센서스 영업이익 필터가 켜져 있는 경우 네이버 컨센서스 조회
+        # 2단계: 컨센서스 영업이익 필터 검증
         if check_cons:
             cons_info = check_naver_consensus(
                 code,
@@ -417,7 +441,14 @@ def run_background_scan(job_id, df_stocks, pattern_choice, min_amount_val, max_w
     manager["total"] = total_count
     manager["results"] = None
 
-    days_back = 1460 if pattern_choice.startswith("3.") else 480
+    # 패턴 0번(컨센서스 단독)은 최근 10일치 데이터만 조회하여 속도 극대화
+    if pattern_choice.startswith("0."):
+        days_back = 10
+    elif pattern_choice.startswith("3."):
+        days_back = 1460
+    else:
+        days_back = 480
+
     end_date = datetime.now().strftime('%Y-%m-%d')
     start_date = (datetime.now() - timedelta(days=days_back)).strftime('%Y-%m-%d')
     min_amt_won = min_amount_val * 100_000_000
