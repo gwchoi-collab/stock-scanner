@@ -42,7 +42,7 @@ pattern = st.sidebar.selectbox(
         "2. 이평선 퍼펙트 패턴 (240선 위 60선 2파 & 20선 2파 시작)",
         "3. 월봉 녹색 캔들 (중간 양봉 포함 누적 9단계 이상 하락)"
     ],
-    index=1
+    index=0
 )
 
 min_amount = st.sidebar.number_input("최소 일 거래대금 (억 원)", min_value=0, value=50, step=10)
@@ -61,7 +61,7 @@ st.sidebar.header("💰 2. 컨센서스 영업이익 조건")
 is_consensus_only = pattern.startswith("0.")
 use_consensus = st.sidebar.checkbox(
     "영업이익 컨센서스 성장 필터 적용",
-    value=False,
+    value=True,
     disabled=is_consensus_only,
     help="설정한 내년 또는 내후년 영업이익 증가율 기준을 만족하는 종목만 추출합니다."
 )
@@ -128,19 +128,31 @@ def parse_number(val_str):
     except ValueError:
         return None
 
+def build_naver_urls(code):
+    code_str = str(code).zfill(6)
+    m_host = "m.stock." + "naver.com"
+    f_host = "finance." + "naver.com"
+    w_host = "stock." + "naver.com"
+    return {
+        "api": f"https://{m_host}/api/stock/{code_str}/finance/annual",
+        "pc_main": f"https://{f_host}/item/main.naver?code={code_str}",
+        "chart_page": f"https://{w_host}/domestic/stock/{code_str}/chart",
+        "cons_page": f"https://{w_host}/domestic/stock/{code_str}/info/consensus"
+    }
+
 def fetch_naver_op_dict(code):
     """네이버 증권에서 연도별 영업이익(억원) 딕셔너리 반환"""
+    urls = build_naver_urls(code)
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Referer": "https://naver.com"
+        "Referer": urls["cons_page"]
     }
 
     op_dict = {}
 
     # 1차: 모바일 네이버 증권 연간 실적 공식 API
     try:
-        api_url = "https://naver.com" + str(code) + "/finance/annual"
-        resp = requests.get(api_url, headers=headers, timeout=5)
+        resp = requests.get(urls["api"], headers=headers, timeout=5)
         if resp.status_code == 200:
             data = resp.json()
             finance_info = data.get("financeInfo", {})
@@ -169,8 +181,7 @@ def fetch_naver_op_dict(code):
     # 2차: PC 네이버 금융 기업실적분석 HTML 테이블 백업
     if len(op_dict) < 3:
         try:
-            url = "https://naver.com" + str(code)
-            resp = requests.get(url, headers=headers, timeout=5)
+            resp = requests.get(urls["pc_main"], headers=headers, timeout=5)
             soup = BeautifulSoup(resp.content, "lxml")
             table = soup.select_one("div.cop_analysis table")
             if table:
@@ -625,6 +636,7 @@ def plot_naver_style_chart(df_raw, timeframe, zoom_level="기본"):
 # ---------------------------------------------------------
 @st.dialog("📊 상세 차트 및 컨센서스", width="large")
 def show_chart_popup(stock_name, stock_code):
+    urls = build_naver_urls(stock_code)
     with st.spinner("차트 데이터를 불러오는 중입니다..."):
         df_chart_raw = get_chart_data(stock_code)
 
@@ -689,13 +701,13 @@ def show_chart_popup(stock_name, stock_code):
         with col_btn1:
             st.link_button(
                 "📈 네이버 차트 페이지",
-                "https://naver.com" + str(stock_code) + "/chart",
+                urls["chart_page"],
                 use_container_width=True
             )
         with col_btn2:
             st.link_button(
                 "💰 네이버 컨센서스 보기",
-                "https://naver.com" + str(stock_code) + "/info/consensus",
+                urls["cons_page"],
                 use_container_width=True
             )
     else:
