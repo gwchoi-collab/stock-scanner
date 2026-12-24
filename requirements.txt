@@ -1,6 +1,9 @@
-streamlit
+streamlit>=1.35.0
 finance-datareader
 pandas
 numpy
 scipy
+plotly
 beautifulsoup4
+lxml
+requests
