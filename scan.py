@@ -3,6 +3,8 @@ import FinanceDataReader as fdr
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
+import threading
+import time
 from scipy.signal import argrelextrema
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -10,11 +12,21 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 st.set_page_config(page_title="나만의 주식 패턴 스캐너", layout="wide")
 st.title("📈 나만의 차트 패턴 종목 발굴기")
 
-# 세션 상태 초기화
-if 'scan_results' not in st.session_state:
-    st.session_state['scan_results'] = None
-if 'scan_info' not in st.session_state:
-    st.session_state['scan_info'] = None
+# ---------------------------------------------------------
+# 서버 메모리에 스캔 상태를 저장하는 백그라운드 매니저 (브라우저 이탈 방어)
+# ---------------------------------------------------------
+@st.cache_resource
+def get_scan_manager():
+    return {
+        "is_running": False,
+        "completed": 0,
+        "total": 0,
+        "results": None,
+        "scan_info": None,
+        "job_id": 0
+    }
+
+manager = get_scan_manager()
 
 # 사이드바 설정
 st.sidebar.header("🔍 검색 조건 설정")
@@ -38,7 +50,7 @@ if pattern.startswith("3."):
         help="이전 하락 캔들의 종가보다 낮으면 카운트할지, 저가보다 낮으면 카운트할지 선택합니다."
     )
 
-# 메인 화면 상단에 현재 선택된 검색 조건 미리보기 표시 (모바일 편의성)
+# 메인 화면 상단 현재 설정 조건 표시
 current_cond_text = f"**📌 현재 설정 조건:** {pattern} | **최소 거래대금:** {min_amount:,}억 원 이상"
 if pattern.startswith("3."):
     current_cond_text += f" | **비교 기준:** {price_basis}"
@@ -67,9 +79,7 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis)
         if amount < min_amt_won:
             return None
 
-        # ---------------------------------------------------------
-        # 패턴 1: 240선 아래 20일선·60일선 쌍바닥(갈매기 파동)
-        # ---------------------------------------------------------
+        # 패턴 1: 240선 아래 쌍바닥(갈매기)
         if pattern_choice.startswith("1."):
             df['MA20'] = df['Close'].rolling(20).mean()
             df['MA60'] = df['Close'].rolling(60).mean()
@@ -103,9 +113,7 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis)
                     '비고': f"{', '.join(p_type)} 쌍바닥"
                 }
 
-        # ---------------------------------------------------------
         # 패턴 2: 이평선 퍼펙트 패턴
-        # ---------------------------------------------------------
         elif pattern_choice.startswith("2."):
             df['MA20'] = df['Close'].rolling(20).mean()
             df['MA60'] = df['Close'].rolling(60).mean()
@@ -150,9 +158,7 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis)
                 '비고': "퍼펙트 패턴 초입"
             }
 
-        # ---------------------------------------------------------
         # 패턴 3: 월봉 녹색 캔들 (중간 양봉 허용 누적 9단계 하락)
-        # ---------------------------------------------------------
         elif pattern_choice.startswith("3."):
             df_month = df.resample('ME').agg({
                 'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last'
@@ -204,6 +210,50 @@ def analyze_stock(row, pattern_choice, min_amt_won, start_date, end_date, basis)
     return None
 
 # ---------------------------------------------------------
+# 백그라운드 스레드 실행 함수
+# ---------------------------------------------------------
+def run_background_scan(job_id, df_stocks, pattern_choice, min_amount_val, max_workers_val, price_basis_val):
+    total_count = len(df_stocks)
+    manager["completed"] = 0
+    manager["total"] = total_count
+    manager["results"] = None
+
+    days_back = 1460 if pattern_choice.startswith("3.") else 480
+    end_date = datetime.now().strftime('%Y-%m-%d')
+    start_date = (datetime.now() - timedelta(days=days_back)).strftime('%Y-%m-%d')
+    min_amt_won = min_amount_val * 100_000_000
+
+    temp_results = []
+
+    with ThreadPoolExecutor(max_workers=max_workers_val) as executor:
+        futures = {
+            executor.submit(analyze_stock, row, pattern_choice, min_amt_won, start_date, end_date, price_basis_val): idx
+            for idx, row in df_stocks.iterrows()
+        }
+        for future in as_completed(futures):
+            if manager["job_id"] != job_id:
+                return
+            manager["completed"] += 1
+            res = future.result()
+            if res is not None:
+                temp_results.append(res)
+
+    if manager["job_id"] == job_id:
+        scan_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        manager["scan_info"] = {
+            'pattern': pattern_choice,
+            'min_amount': min_amount_val,
+            'price_basis': price_basis_val if pattern_choice.startswith("3.") else None,
+            'total_scanned': total_count,
+            'scan_time': scan_time
+        }
+        if temp_results:
+            manager["results"] = pd.DataFrame(temp_results).sort_values(by='거래대금(억)', ascending=False).reset_index(drop=True)
+        else:
+            manager["results"] = pd.DataFrame()
+        manager["is_running"] = False
+
+# ---------------------------------------------------------
 # 차트 데이터 조회 및 Plotly 차트 생성 함수
 # ---------------------------------------------------------
 @st.cache_data(ttl=600)
@@ -212,26 +262,29 @@ def get_chart_data(code):
     df = fdr.DataReader(code, start_dt)
     return df
 
-def plot_candlestick_with_ma(df_raw, timeframe, stock_name, stock_code):
+def plot_candlestick_with_ma(df_raw, timeframe, stock_name, stock_code, zoom_level="기본"):
+    zoom_multiplier = {"확대 (크게)": 0.5, "기본": 1.0, "축소 (길게)": 2.0}[zoom_level]
+
     if timeframe == "일봉":
         df = df_raw.copy()
-        display_bars = 120
+        display_bars = int(120 * zoom_multiplier)
     elif timeframe == "주봉":
         df = df_raw.resample('W').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}).dropna()
-        display_bars = 100
+        display_bars = int(100 * zoom_multiplier)
     elif timeframe == "월봉":
         df = df_raw.resample('ME').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}).dropna()
-        display_bars = 80
+        display_bars = int(80 * zoom_multiplier)
     elif timeframe == "년봉":
         df = df_raw.resample('YE').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}).dropna()
         display_bars = 30
 
+    # 이평선 색상 지정: 5선(파랑), 20선(빨강), 60선(녹색), 120선(흰색), 240선(보라색)
     ma_configs = [
-        (5, 'MA5', '#FF00FF'),    # 자홍색
-        (20, 'MA20', '#FFA500'),  # 주황색
-        (60, 'MA60', '#008000'),  # 초록색
-        (120, 'MA120', '#808080'),# 회색
-        (240, 'MA240', '#000000') # 검은색
+        (5, 'MA5', '#2979FF'),     # 파란색
+        (20, 'MA20', '#FF1744'),   # 빨간색
+        (60, 'MA60', '#00E676'),   # 녹색
+        (120, 'MA120', '#FFFFFF'), # 흰색
+        (240, 'MA240', '#D500F9')  # 보라색
     ]
     for period, col_name, _ in ma_configs:
         df[col_name] = df['Close'].rolling(window=period).mean()
@@ -253,8 +306,8 @@ def plot_candlestick_with_ma(df_raw, timeframe, stock_name, stock_code):
         high=df_plot['High'],
         low=df_plot['Low'],
         close=df_plot['Close'],
-        increasing_line_color='#E74C3C',
-        decreasing_line_color='#3498DB',
+        increasing_line_color='#FF5252',
+        decreasing_line_color='#448AFF',
         name='캔들'
     ))
 
@@ -264,103 +317,119 @@ def plot_candlestick_with_ma(df_raw, timeframe, stock_name, stock_code):
                 x=x_dates,
                 y=df_plot[col_name],
                 mode='lines',
-                line=dict(color=color, width=1.5),
+                line=dict(color=color, width=1.6),
                 name=f'{period}선'
             ))
 
     fig.update_layout(
-        title=f"{timeframe} 차트",
+        template='plotly_dark',
+        paper_bgcolor='#131722',
+        plot_bgcolor='#131722',
         xaxis_rangeslider_visible=False,
         xaxis_type='category',
-        height=420,
-        margin=dict(l=10, r=10, t=40, b=10),
+        dragmode=False,
+        height=400,
+        margin=dict(l=5, r=5, t=35, b=10),
         hovermode='x unified',
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.01,
+            xanchor="left",
+            x=0,
+            font=dict(size=11, color='#FFFFFF')
+        )
     )
-    fig.update_xaxes(nticks=8)
-    fig.update_yaxes(tickformat=",d")
+    fig.update_xaxes(nticks=6, fixedrange=True, showgrid=True, gridcolor='#2A2E39')
+    fig.update_yaxes(tickformat=",d", fixedrange=True, showgrid=True, gridcolor='#2A2E39')
 
     return fig
 
-# ---------------------------------------------------------
-# 팝업(모달) 차트 함수 (@st.dialog)
-# ---------------------------------------------------------
 @st.dialog("📊 종목 상세 차트", width="large")
 def show_chart_popup(stock_name, stock_code):
     st.markdown(f"### **{stock_name}** (`{stock_code}`)")
+
+    zoom_level = st.radio(
+        "🔍 차트 배율 선택",
+        ["확대 (크게)", "기본", "축소 (길게)"],
+        index=1,
+        horizontal=True
+    )
 
     with st.spinner("차트 데이터를 불러오는 중입니다..."):
         df_chart_raw = get_chart_data(stock_code)
 
     if df_chart_raw is not None and not df_chart_raw.empty:
         tab1, tab2, tab3, tab4 = st.tabs(["일봉", "주봉", "월봉", "년봉"])
-        config = {'displayModeBar': False}
+        config = {'displayModeBar': False, 'scrollZoom': False}
 
         with tab1:
-            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "일봉", stock_name, stock_code), use_container_width=True, config=config)
+            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "일봉", stock_name, stock_code, zoom_level), use_container_width=True, config=config)
         with tab2:
-            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "주봉", stock_name, stock_code), use_container_width=True, config=config)
+            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "주봉", stock_name, stock_code, zoom_level), use_container_width=True, config=config)
         with tab3:
-            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "월봉", stock_name, stock_code), use_container_width=True, config=config)
+            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "월봉", stock_name, stock_code, zoom_level), use_container_width=True, config=config)
         with tab4:
-            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "년봉", stock_name, stock_code), use_container_width=True, config=config)
+            st.plotly_chart(plot_candlestick_with_ma(df_chart_raw, "년봉", stock_name, stock_code, zoom_level), use_container_width=True, config=config)
     else:
         st.error("차트 데이터를 불러오지 못했습니다.")
 
 # ---------------------------------------------------------
-# 실행 버튼 및 스캔 로직
+# 실행 및 중지 버튼 영역
 # ---------------------------------------------------------
-if st.button("🚀 전 종목 스캔 시작"):
-    df_stocks = get_krx_stocks()
-    total_count = len(df_stocks)
+col1, col2 = st.columns([2, 1])
+with col1:
+    start_clicked = st.button(
+        "🚀 전 종목 스캔 시작",
+        disabled=manager["is_running"],
+        use_container_width=True
+    )
+with col2:
+    if manager["is_running"]:
+        if st.button("⏹️ 스캔 중지", use_container_width=True):
+            manager["job_id"] += 1
+            manager["is_running"] = False
+            st.warning("스캔이 중지되었습니다.")
+            st.rerun()
 
-    days_back = 1460 if pattern.startswith("3.") else 480
-    end_date = datetime.now().strftime('%Y-%m-%d')
-    start_date = (datetime.now() - timedelta(days=days_back)).strftime('%Y-%m-%d')
-    min_amt_won = min_amount * 100_000_000
+if start_clicked:
+    with st.spinner("🔄 KRX 전 종목 목록을 불러오는 중입니다..."):
+        df_stocks = get_krx_stocks()
+    manager["job_id"] += 1
+    manager["is_running"] = True
+    manager["completed"] = 0
+    manager["total"] = len(df_stocks)
+    current_job = manager["job_id"]
+    thread = threading.Thread(
+        target=run_background_scan,
+        args=(current_job, df_stocks, pattern, min_amount, max_workers, price_basis),
+        daemon=True
+    )
+    thread.start()
+    st.rerun()
 
-    progress_bar = st.progress(0)
-    status_text = st.empty()
-    results = []
+# ---------------------------------------------------------
+# 진행 상황 모니터링 (실시간 로딩바 + 백분율 표시)
+# ---------------------------------------------------------
+if manager["is_running"]:
+    total = manager["total"] if manager["total"] > 0 else 1
+    comp = manager["completed"]
+    ratio = min(comp / total, 1.0)
+    pct = ratio * 100
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {
-            executor.submit(analyze_stock, row, pattern, min_amt_won, start_date, end_date, price_basis): idx
-            for idx, row in df_stocks.iterrows()
-        }
-        completed = 0
-        for future in as_completed(futures):
-            completed += 1
-            if completed % 20 == 0 or completed == total_count:
-                progress_bar.progress(completed / total_count)
-                status_text.text(f"진행 중... ({completed} / {total_count} 종목 분석 완료)")
-            res = future.result()
-            if res is not None:
-                results.append(res)
-
-    # 스캔에 사용된 실제 조건과 시각을 세션에 저장
-    scan_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    st.session_state['scan_info'] = {
-        'pattern': pattern,
-        'min_amount': min_amount,
-        'price_basis': price_basis if pattern.startswith("3.") else None,
-        'total_scanned': total_count,
-        'scan_time': scan_time
-    }
-
-    if results:
-        st.session_state['scan_results'] = pd.DataFrame(results).sort_values(by='거래대금(억)', ascending=False).reset_index(drop=True)
-    else:
-        st.session_state['scan_results'] = pd.DataFrame()
+    with st.container(border=True):
+        st.markdown(f"### ⏳ 전 종목 패턴 스캔 진행 중... **{pct:.1f}%**")
+        st.progress(ratio, text=f"{comp:,} / {total:,} 종목 분석 완료 (다른 앱을 보다가 돌아오셔도 유지됩니다)")
+    time.sleep(0.6)
+    st.rerun()
 
 # ---------------------------------------------------------
 # 결과 출력 및 종목 선택 시 팝업 차트 호출
 # ---------------------------------------------------------
-if st.session_state['scan_results'] is not None:
-    result_df = st.session_state['scan_results']
-    info = st.session_state['scan_info']
+if not manager["is_running"] and manager["results"] is not None:
+    result_df = manager["results"]
+    info = manager["scan_info"]
 
-    # 검색된 조건 요약 박스 출력
     if info:
         cond_details = f"**🔍 적용된 검색 조건** ({info['scan_time']} 기준 / 전체 {info['total_scanned']:,}종목 스캔)\n"
         cond_details += f"- **선택 패턴:** {info['pattern']}\n"
@@ -372,14 +441,12 @@ if st.session_state['scan_results'] is not None:
     if not result_df.empty:
         st.success(f"✅ 총 {len(result_df)}개 종목이 포착되었습니다.")
 
-        # 1. 모바일 터치용 드롭다운 메뉴
         stock_options = ["▼ 차트를 볼 종목을 선택하세요 (터치 시 팝업)"] + [
             f"{row['종목명']} ({row['종목코드']}) - {row['현재가']:,}원"
             for _, row in result_df.iterrows()
         ]
         selected_option = st.selectbox("📱 모바일 간편 종목 선택", stock_options)
 
-        # 2. PC/태블릿용 표 행 클릭
         event = st.dataframe(
             result_df,
             use_container_width=True,
@@ -395,7 +462,6 @@ if st.session_state['scan_results'] is not None:
             mime="text/csv"
         )
 
-        # 선택된 종목 판별 후 팝업 띄우기
         sel_code = None
         sel_name = None
 
